@@ -285,7 +285,7 @@ class SVRDDecomposer:
         drift_logr = (
             -pvalue("ζ")
             + pvalue("ψ0") * tf.exp(pvalue("ψ1") * (tf.math.log(safe_ir) + logk - logr))
-            + 0.5 * sigma_r**2
+            - 0.5 * sigma_r**2
         )
 
         xi = np.float32(self.xi)

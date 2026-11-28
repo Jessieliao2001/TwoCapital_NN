@@ -367,7 +367,7 @@ def step_state(state, policy, evaluator, rng, dt):
     new_state["Y"] = max(0.0, y + drift_y * dt + diffusion_y * d_w_y)
 
     if tech_state < 2:
-        drift_log_r = -float(p["ζ"]) + float(p["ψ0"]) * np.exp(float(p["ψ1"]) * (np.log(max(i_r, 1e-12)) + log_k - log_r)) + 0.5 * sigma_kappa**2
+        drift_log_r = -float(p["ζ"]) + float(p["ψ0"]) * np.exp(float(p["ψ1"]) * (np.log(max(i_r, 1e-12)) + log_k - log_r)) - 0.5 * sigma_kappa**2
         new_state["logR"] = log_r + drift_log_r * dt + sigma_kappa * d_w_log_r
     else:
         new_state["logR"] = 0.0
