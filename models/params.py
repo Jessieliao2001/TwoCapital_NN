@@ -22,7 +22,11 @@ PARAMS = {
     
     ## Training ranges
     "logK_min": 4.0,
-    "logK_max": 7.0,
+    # Upper end extended from 7.0 to 8.5 on 2026-11-26. On [4, 7] the simulated log K, which
+    # starts at log K0 = 6.78, left the range after about 17 years. Capital grows at about 1.3%
+    # per year before a technology jump and at up to 2.7% per year after one, so a 60 year path
+    # ends at about 7.6 without a jump and stays below about 8.4 with one.
+    "logK_max": 8.5,
     "Z_min": 0.01,
     "Z_max": 0.99,
     "Y_min": 0.0,

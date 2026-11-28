@@ -626,10 +626,10 @@ def simulate_path_PreDamagePreTech(
         J_g_prime = tf.zeros_like(R_path_tf)
         J_g_primeprime = tech_jump_intensity_scale * R_path_tf / varrho
     else:
-        # Mirror the intermediate-tech HJB exactly: only its pi-weighted
-        # intermediate-to-post branch is active.
+        # Mirror the intermediate-tech HJB exactly: the only technology jump
+        # is intermediate-to-post, with intensity scale * R / varrho (no pi).
         J_g_prime = tf.zeros_like(R_path_tf)
-        J_g_primeprime = tech_jump_intensity_scale * π * R_path_tf / varrho
+        J_g_primeprime = tech_jump_intensity_scale * R_path_tf / varrho
 
     # Damage intensity (tensor): use indicator (Y > y_lower) 
     J_d_tf = r1  * (tf.exp(r2  / 2.0 * tf.pow(Y_path_tf - y_lower , 2.0)) - 1.0) * tf.cast(Y_path_tf > y_lower , tf.float32)
@@ -1088,11 +1088,10 @@ if __name__ == "__main__":
             "PreDamageIntermTech model for controls/value and a single grouped "
             "technology intensity scale * R / varrho."
         )
-    elif initial_tech_regime == "intermediate" and tech_jump_probability == 0.0:
+    elif initial_tech_regime == "intermediate":
         print(
             "Specification note: the intermediate-tech HJB's only technology "
-            "jump intensity is scale * pi * R / varrho, so technology first-jump "
-            "density is identically zero when pi = 0."
+            "jump intensity is scale * R / varrho (no pi scaling)."
         )
 
     os.makedirs(params["save_folder"], exist_ok=True)

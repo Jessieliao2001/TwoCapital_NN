@@ -31,20 +31,6 @@ To override it:
 export NBER_PRETRAINED_FOLDER=/path/to/nber_legacy
 ```
 
-For runs that take a `PRETRAINED_FOLDER`, use the bundled base checkpoint:
-
-```bash
-export PRETRAINED_FOLDER="$PWD/pretrained/two_stage_tech_base"
-```
-
-For simulation from the bundled base:
-
-```bash
-python models/SimulationStochasticJumps.py \
-  --export-folder pretrained/two_stage_tech_base \
-  --xi 0.05
-```
-
 Historical `params.txt` files are kept as provenance and may still contain old
 absolute paths. The loading code uses the checkpoint prefixes in this folder.
 

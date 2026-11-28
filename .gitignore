@@ -39,6 +39,9 @@ events.out.tfevents*
 control_density_plot_runs.csv
 marginal_density_plot_runs.csv
 
+# Ignore local working notes (the model equations are those of the paper)
+docs/
+
 # Ignore Python runtime artifacts
 __pycache__/
 *.py[cod]

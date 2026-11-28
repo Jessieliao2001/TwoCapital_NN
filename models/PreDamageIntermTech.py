@@ -252,7 +252,10 @@ class PreDamageIntermTechModel:
         ######################
         ### Jump terms
         ######################
-        J_g_prime  = tech_jump_intensity_scale * (1- π) * tf.exp(logR) / varrho ; J_g_prime_prime  =  tech_jump_intensity_scale * π * tf.exp(logR) / varrho 
+        # From the intermediate technology the only jump is to A_g'', with intensity R / varrho.
+        # The factor π that used to scale this intensity was removed (Mike Barnett, 2026-11-25);
+        # π now only splits the first jump in the two pre technology regimes.
+        J_g_prime_prime  =  tech_jump_intensity_scale * tf.exp(logR) / varrho 
         
         v_PreDamagePostTech  = self.v_PreDamagePostTech_nn( tf.concat([logK, Z, Y, A_g_prime_prime *  tf.ones(tf.shape(Y)), logξ, logξ], 1) )
 

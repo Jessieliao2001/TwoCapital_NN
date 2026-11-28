@@ -401,7 +401,8 @@ def step_state(state, policy, evaluator, rng, dt):
                 new_state["logR"] = 0.0
                 tech_event = "tech_0_to_2"
     elif tech_state == 1:
-        j_tech_post = evaluator.tech_jump_intensity_scale * evaluator.pi * np.exp(new_state["logR"]) / float(p["varrho"])
+        # Intermediate-to-post intensity scale * R / varrho, as in the intermediate-tech HJB (no pi).
+        j_tech_post = evaluator.tech_jump_intensity_scale * np.exp(new_state["logR"]) / float(p["varrho"])
         if rng.random() < 1.0 - np.exp(-j_tech_post * dt):
             new_state["tech_state"] = 2
             new_state["A_g"] = float(p["A_g_prime_prime"])
