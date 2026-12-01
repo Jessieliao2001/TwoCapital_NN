@@ -1,72 +1,62 @@
-"""Helpers shared by the analysis scripts in this folder.
+"""Helpers shared by the tools in this folder.
 
-Import this module before numpy or tensorflow: it keeps the numerical
-libraries single threaded when no thread count is set, which the Mercury
-login node needs (few processes per user).
+Import this module before numpy: it keeps the numerical libraries single
+threaded when no thread count is set, which the Mercury login node needs (few
+processes per user). The tools read output files only. They work on runs of
+this code and on runs of the earlier TensorFlow code, whose output folders have
+the same simulation files.
 """
 import os
 import pathlib
 import sys
 
-for thread_variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
-                        "TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS"):
+for thread_variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(thread_variable, "1")
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-# The tools import code from scripts/ and models/: leave no cache files there.
+# The tools import code from scripts/ and solver/: leave no cache files there.
 sys.dont_write_bytecode = True
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-MODELS_FOLDER = REPO_ROOT / "models"
-sys.path.insert(0, str(MODELS_FOLDER))
+# Folder that holds solver/ and scripts/: the repository, or the code copy of a run.
+CODE_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CODE_ROOT))
 
-from params import PARAMS  # noqa: E402
+from solver.params import parameter_file, read_run_parameters  # noqa: E402
+from solver.regimes import SOLVE_ORDER  # noqa: E402
 
 # The six HJB regimes, each listed after the regimes whose value networks it loads.
-REGIMES_IN_SOLVE_ORDER = (
-    "PostDamagePostTech", "PostDamageIntermTech", "PreDamagePostTech",
-    "PostDamagePreTech", "PreDamageIntermTech", "PreDamagePreTech",
-)
-# Regimes whose trained value networks each regime loads as continuation values.
-UPSTREAM_REGIMES = {
-    "PostDamagePostTech": (),
-    "PostDamageIntermTech": ("PostDamagePostTech",),
-    "PreDamagePostTech": ("PostDamagePostTech",),
-    "PostDamagePreTech": ("PostDamagePostTech", "PostDamageIntermTech"),
-    "PreDamageIntermTech": ("PreDamagePostTech", "PostDamageIntermTech"),
-    "PreDamagePreTech": ("PreDamagePostTech", "PreDamageIntermTech", "PostDamagePreTech"),
-}
+REGIMES_IN_SOLVE_ORDER = SOLVE_ORDER
 
 
 def trained_logK_max(export_folder):
     """Return the upper end of the log K range on which the networks of one run were trained.
 
-    Every regime script appends its parameters to <Regime>/params.txt. The
-    value is read from there, so runs trained on different ranges can be
-    compared. The script stops if the regimes of the run disagree or if no
-    regime records the value.
+    A run of this code records its parameters in <export folder>/run_parameters.txt. A run
+    of the TensorFlow code recorded them in <Regime>/params.txt of every regime. The script
+    stops if the regimes of such a run disagree or if no record is found.
 
     Parameters
     ----------
     export_folder : pathlib.Path
-        Folder with the regime subfolders of one run.
+        Output folder of one run, with the regime subfolders.
 
     Returns
     -------
     float
         logK_max of the run.
     """
+    if parameter_file(export_folder.parent).exists():
+        return read_run_parameters(export_folder.parent).logK_max
     recorded = {}
     for regime in REGIMES_IN_SOLVE_ORDER:
-        parameter_file = export_folder / regime / "params.txt"
-        if not parameter_file.exists():
+        regime_record = export_folder / regime / "params.txt"
+        if not regime_record.exists():
             continue
-        with open(parameter_file) as handle:
+        with open(regime_record) as handle:
             values = [float(line.split(":", 1)[1]) for line in handle if line.startswith("logK_max:")]
         if values:
             # A rerun into the same folder appends a new block: the last one is the current run.
             recorded[regime] = values[-1]
     if not recorded:
-        sys.exit(f"{export_folder}: no <Regime>/params.txt records logK_max")
+        sys.exit(f"{export_folder}: no run_parameters.txt and no <Regime>/params.txt records logK_max")
     if len(set(recorded.values())) > 1:
         sys.exit(f"{export_folder}: regimes were trained on different log K ranges: {recorded}")
     return next(iter(recorded.values()))
@@ -110,8 +100,8 @@ def simulation_folders(export_folder):
     Returns
     -------
     dict
-        ξ label as in the folder name (for example "0.100") -> folder with
-        one text file per simulated series, sorted by ξ.
+        xi label as in the folder name (for example "0.100") -> folder with
+        one text file per simulated series, sorted by xi.
     """
     base = export_folder / "SimulationDeterministic"
     folders = sorted(base.glob("SimulationOutputs_ξ_*"), key=lambda folder: float(folder.name.split("_")[-1]))

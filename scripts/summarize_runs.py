@@ -4,9 +4,9 @@ Usage: python scripts/summarize_runs.py LABEL=EXPORT_FOLDER [LABEL=EXPORT_FOLDER
 
 An export folder holds the six regime subfolders of one run and, after the
 deterministic simulation, SimulationDeterministic/. The script prints three
-tables in markdown: the losses at the last logged step (the saved networks
-are those of the best step, not of the last one, their residuals are in the
-output of evaluate_weights.py), the simulated series at selected years, and
+tables in markdown: the losses at the last logged step (the networks in
+weights_best.npz are those of the best step, not of the last one), the
+simulated series at selected years, and
 the first year at which log K leaves the box the networks were trained on.
 Nothing is written to disk, redirect the output to keep it.
 """
@@ -62,10 +62,9 @@ def print_loss_table(runs):
         Label -> export folder of each run.
     """
     print("### Losses at the last logged step\n")
-    print("The saved networks are those of the best step, not of the last one. "
-          "For the residuals of the saved networks see the output of evaluate_weights.py. "
+    print("The networks in weights_best.npz are those of the best step, not of the last one. "
           "Each run measures its losses on its own training range, and the same networks have a larger "
-          "residual on a wider range of log K, so compare runs with different ranges with evaluate_weights.py.\n")
+          "residual on a wider range of log K.\n")
     print("| run | upper end of log K | regime | step | " + " | ".join(LOSS_COLUMNS) + " |")
     print("|---|---|---|---|" + "---|" * len(LOSS_COLUMNS))
     for label, export_folder in runs.items():

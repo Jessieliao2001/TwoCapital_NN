@@ -21,8 +21,9 @@ SimulationDeterministicPlot/
 SimulationResultsPlot/
 SVRDDecomposition/
 pretrained/*
-!pretrained/README.md
-!pretrained/MANIFEST.sha256
+
+# Local backup of the TensorFlow code this solver was ported from (in git: branch tf_cleanup_noPie)
+TensorFlow/
 
 # Ignore TensorFlow / checkpoint / numerical binary outputs
 events.out.tfevents*
