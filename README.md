@@ -2,7 +2,7 @@
 
 Code for Barnett, Brock, Hansen, Hu and Huang, "A Deep Learning Analysis of Climate Change, Innovation, and Uncertainty". The value function and the controls of each of the six HJB regimes are neural networks.
 
-The solver is written in PyTorch (`solver/`). The TensorFlow code it was ported from is on the branch `tf_cleanup_noPie`.
+PyTorch version (`solver/`). Equations and parameters are the settings confirmed on 2026-11-30.
 
 ## Layout
 
