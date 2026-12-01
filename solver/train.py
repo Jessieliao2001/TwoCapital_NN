@@ -11,7 +11,8 @@ RUN_FOLDER/output/REGIME:
     weights_best.npz        weights at the validation with the lowest score, all networks of the regime
     weights_last.npz        weights after the last step
     training_history.csv    validation residuals, one row per validation
-    constraint_batches.csv  number of batches that fell into the constraint branch between validations
+    constraint_batches.csv  number of steps in the constraint branch between validations
+    training_functions.txt  one line: whether the training steps ran compiled
     training_state.pt       state from which an interrupted run continues, removed at the end
     loss_*_history.png      one plot per validation residual
 
@@ -36,6 +37,8 @@ from .regimes import REGIMES, SOLVE_ORDER, dependencies
 # Order of the networks in the activation lists of the parameters.
 NETWORK_ORDER = ("v_nn", "i_g_nn", "i_d_nn", "i_r_nn")
 WEIGHTS_BEST, WEIGHTS_LAST, TRAINING_STATE = "weights_best.npz", "weights_last.npz", "training_state.pt"
+# Methods of RegimeModel that a training step calls. They contain no branch, so each can be compiled as a whole.
+STEP_FUNCTIONS = ("evaluate_jump_targets", "controls_and_violations", "value_loss", "control_loss")
 
 
 # ----------------------------------------------------------------------------
@@ -67,6 +70,45 @@ def activation(name, theta=None):
     return functions[name]
 
 
+def activation_derivatives(name, theta=None):
+    """Return the activation function with the given name together with its first two derivatives.
+
+    Parameters
+    ----------
+    name, theta
+        As in activation.
+
+    Returns
+    -------
+    callable
+        z -> (phi(z), phi'(z), phi''(z)), elementwise on tensors.
+    """
+    phi = activation(name, theta)
+    if name == "swish":
+        # phi = z s with s the sigmoid of z.
+        def derivatives(z):
+            """Return (phi(z), phi'(z), phi''(z)) of swish for a tensor z, each of the shape of z."""
+            s = torch.sigmoid(z)
+            return phi(z), s * (1 + z * (1 - s)), s * (1 - s) * (2 + z * (1 - 2 * s))
+    elif name == "tanh":
+        def derivatives(z):
+            """Return (phi(z), phi'(z), phi''(z)) of tanh for a tensor z, each of the shape of z."""
+            t = phi(z)
+            return t, 1 - t * t, -2 * t * (1 - t * t)
+    elif name == "softplus":
+        def derivatives(z):
+            """Return (phi(z), phi'(z), phi''(z)) of softplus for a tensor z, each of the shape of z."""
+            s = torch.sigmoid(z)
+            return phi(z), s, s * (1 - s)
+    else:
+        # phi = 1 - a / (e + 1) with e = exp(2 z) and a = 1 + 1 / theta.
+        def derivatives(z):
+            """Return (phi(z), phi'(z), phi''(z)) of the bounded tanh for a tensor z, each of the shape of z."""
+            e, a = torch.exp(2.0 * z), 1.0 + 1.0 / theta
+            return phi(z), 2 * a * e / (e + 1) ** 2, 4 * a * e * (1 - e) / (e + 1) ** 3
+    return derivatives
+
+
 class FeedForwardSubNet(torch.nn.Module):
     """Feed forward network whose output layer sees the sum of the hidden layers.
 
@@ -81,17 +123,21 @@ class FeedForwardSubNet(torch.nn.Module):
         Width of the input.
     num_hiddens : sequence of int
         Units of the hidden layers.
-    hidden_activation, output_activation : callable
-        phi and psi.
+    hidden_activation, output_activation : str
+        Names of phi and psi, see activation.
+    theta : float or None
+        Argument of activation, for "bounded_tanh".
     batch_norm_epsilon : float
         Constant added to the stored variance inside the batch normalisation layers.
     """
 
-    def __init__(self, num_inputs, num_hiddens, hidden_activation, output_activation, batch_norm_epsilon):
+    def __init__(self, num_inputs, num_hiddens, hidden_activation, output_activation, theta, batch_norm_epsilon):
         """Create the layers, see the class docstring for the arguments."""
         super().__init__()
-        self.hidden_activation = hidden_activation
-        self.output_activation = output_activation
+        self.hidden_activation = activation(hidden_activation, theta)
+        self.output_activation = activation(output_activation, theta)
+        self.hidden_derivatives = activation_derivatives(hidden_activation, theta)
+        self.output_derivatives = activation_derivatives(output_activation, theta)
         widths = (num_inputs,) + tuple(num_hiddens)
         self.bn_layers = torch.nn.ModuleList(torch.nn.BatchNorm1d(width, eps=batch_norm_epsilon) for width in widths)
         self.dense_layers = torch.nn.ModuleList(
@@ -108,14 +154,71 @@ class FeedForwardSubNet(torch.nn.Module):
 
     def forward(self, x):
         """Return the output of shape (batch, 1) for an input of shape (batch, num_inputs)."""
+        return self.forward_with_derivatives(x)[0]
+
+    def forward_with_derivatives(self, x, columns=(), pairs=()):
+        """Return the output and, on request, its first and second derivatives in some input columns.
+
+        The derivatives are carried through the layers next to the values. A dense layer
+        acts on them like on the values without its bias, a batch normalisation layer
+        multiplies them by its scale, and an activation phi turns the derivatives z_j,
+        z_jk of its argument into phi'(z) z_j and phi''(z) z_j z_k + phi'(z) z_jk.
+
+        Parameters
+        ----------
+        x : Tensor
+            Shape (batch, num_inputs).
+        columns : tuple of int
+            Input columns in which to differentiate. Empty: values only.
+        pairs : tuple of (int, int)
+            Second derivatives to return, each a pair of positions in columns.
+
+        Returns
+        -------
+        y : Tensor
+            Output, shape (batch, 1).
+        first : Tensor or None
+            Shape (len(columns), batch, 1): derivative of y in each column.
+        second : Tensor or None
+            Shape (len(pairs), batch, 1): second derivative of y for each pair.
+        """
         if any(layer.training for layer in self.bn_layers):
             raise RuntimeError("a batch normalisation layer was switched to training mode")
-        x = self.bn_layers[0](x)
-        hidden_sum = None
+        differentiate = len(columns) > 0
+        h = self.bn_layers[0](x)
+        if differentiate:
+            left = torch.tensor([j for j, _ in pairs], dtype=torch.long, device=x.device)
+            right = torch.tensor([k for _, k in pairs], dtype=torch.long, device=x.device)
+            # Scale of every batch normalisation layer: its derivative in evaluation mode.
+            scales = [layer.weight * torch.rsqrt(layer.running_var + layer.eps) for layer in self.bn_layers]
+            # h_j: derivative of h in each requested column, shape (columns, 1 or batch, width).
+            # After the first layer it is the scale of that column in its own place and zero elsewhere.
+            selector = x.new_zeros((len(columns), 1, x.shape[1]))
+            selector[range(len(columns)), 0, list(columns)] = 1.0
+            h_j, h_jk = selector * scales[0], None
+        sum_h = sum_j = sum_jk = None
         for k, dense in enumerate(self.dense_layers[:-1]):
-            x = self.bn_layers[k + 1](self.hidden_activation(dense(x)))
-            hidden_sum = x if hidden_sum is None else hidden_sum + x
-        return self.output_activation(self.dense_layers[-1](hidden_sum))
+            z = dense(h)
+            if differentiate:
+                z_j = h_j @ dense.weight.T
+                a, a_1, a_2 = self.hidden_derivatives(z)
+                h_jk_new = a_2 * z_j.index_select(0, left) * z_j.index_select(0, right)
+                if h_jk is not None:
+                    h_jk_new = h_jk_new + a_1 * (h_jk @ dense.weight.T)
+                h_j, h_jk = a_1 * z_j * scales[k + 1], h_jk_new * scales[k + 1]
+                sum_j = h_j if sum_j is None else sum_j + h_j
+                sum_jk = h_jk if sum_jk is None else sum_jk + h_jk
+            else:
+                a = self.hidden_activation(z)
+            h = self.bn_layers[k + 1](a)
+            sum_h = h if sum_h is None else sum_h + h
+        output = self.dense_layers[-1]
+        z = output(sum_h)
+        if not differentiate:
+            return self.output_activation(z), None, None
+        z_j, z_jk = sum_j @ output.weight.T, sum_jk @ output.weight.T
+        y, y_1, y_2 = self.output_derivatives(z)
+        return y, y_1 * z_j, y_2 * z_j.index_select(0, left) * z_j.index_select(0, right) + y_1 * z_jk
 
     def arrays(self):
         """Return the weights under the names used in weight files.
@@ -178,9 +281,8 @@ def build_network(network_name, num_inputs, p):
     """
     position = NETWORK_ORDER.index(network_name)
     theta = {"i_g_nn": p.theta_g, "i_d_nn": p.theta_d}.get(network_name)
-    return FeedForwardSubNet(num_inputs, [p.num_neurons] * p.num_hidden_layers,
-                             activation(p.hidden_activations[position], theta),
-                             activation(p.output_activations[position], theta), p.batch_norm_epsilon)
+    return FeedForwardSubNet(num_inputs, [p.num_neurons] * p.num_hidden_layers, p.hidden_activations[position],
+                             p.output_activations[position], theta, p.batch_norm_epsilon)
 
 
 # ----------------------------------------------------------------------------
@@ -236,6 +338,9 @@ class RegimeModel(torch.nn.Module):
             with np.load(file) as stored:
                 network.import_arrays(stored, "v_nn", file)
             self.continuations[target] = network.requires_grad_(False)
+        # The functions a training step calls, by name: the methods themselves, or their
+        # compiled versions after compile_for_training.
+        self.step_functions = {name: getattr(self, name) for name in STEP_FUNCTIONS}
 
     def value_parameters(self):
         """Return the list of parameters that the value optimizer updates: those of the value network."""
@@ -289,7 +394,7 @@ class RegimeModel(torch.nn.Module):
         """Return the continuation values right after each jump at a batch of states (hjb.evaluate_jump_targets)."""
         return hjb.evaluate_jump_targets(self.spec, self.p, self.continuations, state)
 
-    def pde_rhs(self, state, jump_values=None, create_graph=False):
+    def pde_rhs(self, state, jump_values=None, differentiate=None, controls=None):
         """HJB right side and first order condition residuals at a batch of states.
 
         Parameters
@@ -297,8 +402,10 @@ class RegimeModel(torch.nn.Module):
         state : State
         jump_values : tuple, optional
             From evaluate_jump_targets on the same state. Computed here if omitted.
-        create_graph : bool
-            True in the value update, see hjb.pde_rhs.
+        differentiate : str, optional
+            "value", "controls" or None, see hjb.pde_rhs.
+        controls : Controls, optional
+            Controls at state that were computed before, see hjb.pde_rhs.
 
         Returns
         -------
@@ -306,7 +413,7 @@ class RegimeModel(torch.nn.Module):
         """
         if jump_values is None:
             jump_values = self.evaluate_jump_targets(state)
-        return hjb.pde_rhs(self.spec, self.p, self.networks, state, jump_values, create_graph)
+        return hjb.pde_rhs(self.spec, self.p, self.networks, state, jump_values, differentiate, controls)
 
     def _loss_dv_dY(self, terms, state):
         """Penalty on v_Y > 0 where Y > y_upper, plus the penalty offset.
@@ -324,54 +431,180 @@ class RegimeModel(torch.nn.Module):
         dtype = terms.v_Y.dtype
         return terms.v_Y * (state.Y > self.p.y_upper).to(dtype) * (terms.v_Y > 0).to(dtype) + self.p.penalty_offset
 
-    def training_loss(self, state, compute_control, jump_values=None):
-        """Loss of the value update or of the control update on one batch.
+    def controls(self, state):
+        """Evaluate the control networks at a batch of states.
 
         Parameters
         ----------
         state : State
-        compute_control : bool
-            False for the loss of the value network, True for the loss of the control networks.
-        jump_values : tuple, optional
+
+        Returns
+        -------
+        Controls
+            Differentiable in the weights of the control networks unless the caller switched that off.
+        """
+        return hjb.controls_from_networks(self.spec, self.networks,
+                                          hjb.network_input(self.spec.inputs, state, self.p))
+
+    def _constrained_quantities(self, state, controls):
+        """Return the three quantities that must stay above p.log_argument_floor.
+
+        Parameters
+        ----------
+        state : State
+        controls : Controls
+
+        Returns
+        -------
+        tuple of Tensor
+            (c, 1 + theta_g i_g, 1 + theta_d i_d), each of shape (batch, 1).
+        """
+        one_plus_theta_d_i_d, one_plus_theta_g_i_g = hjb.investment_arguments(self.p, controls)
+        return hjb.consumption(self.spec, self.p, state, controls), one_plus_theta_g_i_g, one_plus_theta_d_i_d
+
+    @torch.no_grad()
+    def controls_and_violations(self, state):
+        """Evaluate the control networks and find the points that violate a constraint.
+
+        Parameters
+        ----------
+        state : State
+
+        Returns
+        -------
+        controls : Controls
+            As constants.
+        masks : tuple of Tensor
+            For each quantity of _constrained_quantities, True where it lies below p.log_argument_floor.
+        violations : Tensor
+            Scalar, the number of True entries in the three masks. If it is positive, the
+            batch is in the constraint branch.
+        """
+        controls = self.controls(state)
+        masks = tuple(quantity < self.p.log_argument_floor
+                      for quantity in self._constrained_quantities(state, controls))
+        return controls, masks, masks[0].sum() + masks[1].sum() + masks[2].sum()
+
+    def constraint_loss(self, state, controls, masks):
+        """Loss of both updates in the constraint branch: the penalty on the violated constraints.
+
+        Parameters
+        ----------
+        state : State
+        controls : Controls
+            At state.
+        masks : tuple of Tensor
+            From controls_and_violations on the same state: where each constraint is violated.
+
+        Returns
+        -------
+        Tensor
+            Scalar: root mean squares of -c, -(1 + theta_g i_g) and -(1 + theta_d i_d) on the
+            violating points (zero elsewhere), each plus the penalty offset, added up. It depends
+            on the control networks only.
+        """
+        loss = 0.0
+        for quantity, mask in zip(self._constrained_quantities(state, controls), masks):
+            loss = loss + rms(-quantity * mask.to(quantity.dtype) + self.p.penalty_offset)
+        return loss
+
+    def _foc_loss(self, terms):
+        """Sum of the root mean squares of the first order condition residuals of an HJBTerms (a scalar tensor)."""
+        loss = rms(terms.FOC_g) + rms(terms.FOC_d)
+        return loss + rms(terms.FOC_r) if self.spec.has_rd else loss
+
+    def value_loss(self, state, jump_values, controls):
+        """Loss of the value update outside the constraint branch.
+
+        Parameters
+        ----------
+        state : State
+        jump_values : tuple
+            From evaluate_jump_targets on the same state.
+        controls : Controls
+            From controls_and_violations on the same state: constants in this update.
+
+        Returns
+        -------
+        Tensor
+            Scalar: root mean squares of the HJB residual, of the first order condition
+            residuals and of the two sign penalties, added up.
+        """
+        terms = self.pde_rhs(state, jump_values, differentiate="value", controls=controls)
+        loss = rms(terms.rhs - terms.delta_v) + self._foc_loss(terms) + rms(self._loss_dv_dY(terms, state))
+        if self.spec.has_rd:
+            # Penalty on v_logR < 0. It is part of the value loss but not of the validation residuals.
+            loss = loss + rms(terms.v_logR * (terms.v_logR < 0.0).to(terms.v_logR.dtype) + self.p.penalty_offset)
+        return loss
+
+    def control_loss(self, state, jump_values):
+        """Loss of the control update outside the constraint branch.
+
+        Parameters
+        ----------
+        state : State
+        jump_values : tuple
             From evaluate_jump_targets on the same state.
 
         Returns
         -------
-        loss : Tensor
-            Scalar. Value loss: root mean squares of the HJB residual, of the first order
-            condition residuals and of the two sign penalties, added up. Control loss: minus
-            the mean HJB residual plus the root mean squares of the first order condition residuals.
-        constrained : bool
-            True if some point of the batch has consumption, 1 + theta_g i_g or 1 + theta_d i_d
-            below p.log_argument_floor. Both losses are then replaced by the penalty on these
-            violations. That penalty does not depend on the value network, whose gradient is then zero.
+        Tensor
+            Scalar: minus the mean HJB residual (the controls maximise the HJB right side)
+            plus the root mean squares of the first order condition residuals.
         """
-        p = self.p
-        terms = self.pde_rhs(state, jump_values, create_graph=not compute_control)
-        dtype = terms.c.dtype
-        violations = [quantity < p.log_argument_floor
-                      for quantity in (terms.c, terms.one_plus_theta_g_i_g, terms.one_plus_theta_d_i_d)]
-        if sum(int(violation.sum()) for violation in violations) > 0:
-            penalties = [rms(-quantity * violation.to(dtype) + p.penalty_offset) for quantity, violation in
-                         zip((terms.c, terms.one_plus_theta_g_i_g, terms.one_plus_theta_d_i_d), violations)]
-            return penalties[0] + penalties[1] + penalties[2], True
+        terms = self.pde_rhs(state, jump_values, differentiate="controls")
+        return -torch.mean(terms.rhs - terms.delta_v) + self._foc_loss(terms)
 
-        residual = terms.rhs - terms.delta_v
-        if compute_control:
-            # Maximise the HJB right side and solve the first order conditions.
-            loss = -torch.mean(residual) + rms(terms.FOC_g) + rms(terms.FOC_d)
-            if self.spec.has_rd:
-                loss = loss + rms(terms.FOC_r)
-            return loss, False
+    def value_update(self, state, jump_values, controls, masks, constrained):
+        """Loss of the value update on one batch and its gradient.
 
-        loss = rms(residual) + rms(terms.FOC_g) + rms(terms.FOC_d)
-        if self.spec.has_rd:
-            loss = loss + rms(terms.FOC_r)
-        loss = loss + rms(self._loss_dv_dY(terms, state))
-        if self.spec.has_rd:
-            # Penalty on v_logR < 0. It is part of the value loss but not of the validation residuals.
-            loss = loss + rms(terms.v_logR * (terms.v_logR < 0.0).to(dtype) + p.penalty_offset)
-        return loss, False
+        Parameters
+        ----------
+        state : State
+        jump_values : tuple
+            From evaluate_jump_targets on the same state.
+        controls, masks
+            From controls_and_violations on the same state.
+        constrained : bool
+            Whether the batch is in the constraint branch.
+
+        Returns
+        -------
+        loss : Tensor
+            Scalar.
+        gradients : sequence of Tensor
+            One per entry of value_parameters(). In the constraint branch the loss is the penalty
+            on the violations, which does not depend on the value network: the gradient is then
+            zero, and Adam still moves the weights through its first moment.
+        """
+        if constrained:
+            with torch.no_grad():
+                loss = self.constraint_loss(state, controls, masks)
+            return loss, [torch.zeros_like(parameter) for parameter in self.value_parameters()]
+        loss = self.step_functions["value_loss"](state, jump_values, controls)
+        return loss, torch.autograd.grad(loss, self.value_parameters())
+
+    def control_update(self, state, jump_values, masks, constrained):
+        """Loss of the control update on one batch and its gradient.
+
+        Parameters
+        ----------
+        state, jump_values, masks, constrained
+            As in value_update. The control networks are evaluated again here, now with their
+            weights recorded for differentiation, and v comes from the value network as it is now.
+
+        Returns
+        -------
+        loss : Tensor
+            Scalar.
+        gradients : sequence of Tensor
+            One per entry of control_parameters().
+        """
+        if constrained:
+            loss = self.constraint_loss(state, self.controls(state), masks)
+        else:
+            loss = self.step_functions["control_loss"](state, jump_values)
+        return loss, torch.autograd.grad(loss, self.control_parameters())
 
     def validation_residuals(self, state):
         """Root mean square residuals on one batch.
@@ -388,6 +621,67 @@ class RegimeModel(torch.nn.Module):
             residuals += (rms(terms.FOC_r),)
         return residuals + (rms(self._loss_dv_dY(terms, state)),)
 
+    def _trial(self, functions, state):
+        """Call the four step functions once on a batch, with the two gradients, and return the two losses.
+
+        Parameters
+        ----------
+        functions : dict
+            Name in STEP_FUNCTIONS -> function.
+        state : State
+
+        Returns
+        -------
+        tuple of float
+            (value loss, control loss) outside the constraint branch, whatever the batch.
+        """
+        jump_values = functions["evaluate_jump_targets"](state)
+        controls, _, _ = functions["controls_and_violations"](state)
+        loss_v = functions["value_loss"](state, jump_values, controls)
+        torch.autograd.grad(loss_v, self.value_parameters())
+        loss_c = functions["control_loss"](state, jump_values)
+        torch.autograd.grad(loss_c, self.control_parameters())
+        return float(loss_v.detach()), float(loss_c.detach())
+
+    def compile_for_training(self, state):
+        """Switch the four functions of a training step to compiled versions, if that works here.
+
+        torch.compile turns a function of many small tensor operations into a few compiled
+        loops, which makes a training step several times faster. The compiled functions
+        compute the same formulas. Their results differ from the uncompiled ones by rounding.
+        They are used for the training steps only: validation and simulation always use the
+        uncompiled functions.
+
+        Parameters
+        ----------
+        state : State
+            A batch of the training batch size. The functions are compiled for it and tried on
+            it once, and their losses are compared with those of the uncompiled functions.
+
+        Returns
+        -------
+        compiled : bool
+            True if the compiled functions are now in step_functions. False if compiling or the
+            trial raised an error (for example no C++ compiler on the machine), or if a compiled
+            loss differs from the uncompiled one by more than p.compile_tolerance times the
+            value loss: the model then keeps its uncompiled functions.
+        message : str
+            One line that says what happened.
+        """
+        plain = {name: getattr(self, name) for name in STEP_FUNCTIONS}
+        try:
+            compiled = {name: torch.compile(function) for name, function in plain.items()}
+            reference, trial = self._trial(plain, state), self._trial(compiled, state)
+        except Exception as error:   # any failure of the compiler: training continues uncompiled
+            return False, f"not compiled, compiling or the trial failed: {type(error).__name__}: {error}"
+        scale = abs(reference[0])
+        differences = [0.0 if a == b or (math.isnan(a) and math.isnan(b)) else abs(a - b) / scale
+                       for a, b in zip(reference, trial)]
+        if not max(differences) <= self.p.compile_tolerance:
+            return False, f"not compiled, losses differ from the uncompiled ones by {max(differences):.2e} of the value loss"
+        self.step_functions = compiled
+        return True, f"compiled, losses agree with the uncompiled ones to {max(differences):.1e} of the value loss"
+
 
 def large_sample_validation(model, generator):
     """Average the validation residuals over p.validation_batches fresh batches of p.validation_batch_size points.
@@ -400,8 +694,7 @@ def large_sample_validation(model, generator):
     p = model.p
     batches = [model.validation_residuals(hjb.sample_state(p, p.validation_batch_size, generator))
                for _ in range(p.validation_batches)]
-    return tuple(float(torch.mean(torch.stack([batch[i].detach() for batch in batches])))
-                 for i in range(len(batches[0])))
+    return tuple(float(torch.mean(torch.stack([batch[i] for batch in batches]))) for i in range(len(batches[0])))
 
 
 def validation_score(residuals, control_weight):
@@ -484,8 +777,11 @@ class Adam:
         self.base_lr = base_lr
         self.p = p
         self.iterations = 0
-        self.first_moments = [torch.zeros_like(parameter) for parameter in self.parameters]
-        self.second_moments = [torch.zeros_like(parameter) for parameter in self.parameters]
+        # The moments of all parameters are kept as one vector each, so that an update is a
+        # handful of operations whatever the number of parameter tensors.
+        size = sum(parameter.numel() for parameter in self.parameters)
+        self.first_moment = self.parameters[0].new_zeros(size)
+        self.second_moment = self.parameters[0].new_zeros(size)
 
     @torch.no_grad()
     def apply_gradients(self, gradients):
@@ -510,11 +806,15 @@ class Adam:
             norm = torch.nn.utils.clip_grad_norm_(self.parameters, p.gradient_clip_norm)
         else:
             norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in gradients]))
-        a = self.step_size()
-        for parameter, m, s in zip(self.parameters, self.first_moments, self.second_moments):
-            m.add_((parameter.grad - m) * (1 - p.adam_beta_1))
-            s.add_((torch.square(parameter.grad) - s) * (1 - p.adam_beta_2))
-            parameter.sub_((m * a) / (torch.sqrt(s) + p.adam_epsilon))
+        g = torch.cat([parameter.grad.reshape(-1) for parameter in self.parameters])
+        m, s = self.first_moment, self.second_moment
+        m.add_((g - m) * (1 - p.adam_beta_1))
+        s.add_((torch.square(g) - s) * (1 - p.adam_beta_2))
+        update = (m * self.step_size()) / (torch.sqrt(s) + p.adam_epsilon)
+        start = 0
+        for parameter in self.parameters:
+            parameter.sub_(update[start:start + parameter.numel()].view_as(parameter))
+            start += parameter.numel()
         self.iterations += 1
         return float(norm)
 
@@ -532,14 +832,15 @@ class Adam:
 
     def state_dict(self):
         """Return the state needed to continue: update count and the two moments."""
-        return {"iterations": self.iterations, "first_moments": [m.clone() for m in self.first_moments],
-                "second_moments": [s.clone() for s in self.second_moments]}
+        return {"iterations": self.iterations, "first_moment": self.first_moment.clone(),
+                "second_moment": self.second_moment.clone()}
 
     def load_state_dict(self, state):
         """Restore a state returned by state_dict."""
         self.iterations = int(state["iterations"])
-        for own, stored in zip(self.first_moments + self.second_moments,
-                               state["first_moments"] + state["second_moments"]):
+        for own, stored in ((self.first_moment, state["first_moment"]), (self.second_moment, state["second_moment"])):
+            if stored.shape != own.shape:
+                raise ValueError(f"saved moment has shape {tuple(stored.shape)}, expected {tuple(own.shape)}")
             own.copy_(stored)
 
 
@@ -585,21 +886,22 @@ def train_step(model, state, optimizers):
     -------
     loss_v, loss_c : float
         Value loss and control loss on the batch.
-    constrained_v, constrained_c : bool
-        Whether each update used the constraint penalty instead of its loss.
+    constrained : bool
+        Whether the batch was in the constraint branch, where both updates use the penalty
+        on the violated constraints instead of their loss.
     """
     # The continuation values depend on no trained parameter: computed once for both updates.
-    jump_values = model.evaluate_jump_targets(state)
-    loss_v, constrained_v = model.training_loss(state, compute_control=False, jump_values=jump_values)
-    # In the constraint branch the loss does not depend on the value network. Its gradient
-    # is then zero, not missing, and Adam still moves the weights through the first moment.
-    gradients = torch.autograd.grad(loss_v, model.value_parameters(), allow_unused=True, materialize_grads=True)
+    jump_values = model.step_functions["evaluate_jump_targets"](state)
+    # The control networks do not change before the control update, so one evaluation decides
+    # for both updates whether the batch is in the constraint branch.
+    controls, masks, violations = model.step_functions["controls_and_violations"](state)
+    constrained = int(violations) > 0
+    loss_v, gradients = model.value_update(state, jump_values, controls, masks, constrained)
     optimizers[0].apply_gradients(gradients)
     # The control loss is evaluated with the value network that was just updated.
-    loss_c, constrained_c = model.training_loss(state, compute_control=True, jump_values=jump_values)
-    gradients = torch.autograd.grad(loss_c, model.control_parameters(), allow_unused=True, materialize_grads=True)
+    loss_c, gradients = model.control_update(state, jump_values, masks, constrained)
     optimizers[1].apply_gradients(gradients)
-    return float(loss_v.detach()), float(loss_c.detach()), constrained_v, constrained_c
+    return float(loss_v.detach()), float(loss_c.detach()), constrained
 
 
 def warm_start(model, p):
@@ -625,8 +927,7 @@ def write_history(folder, spec, history, constraint_counts):
     history : list
         Rows [step, residuals..., elapsed seconds].
     constraint_counts : list
-        Rows [step, value updates in the constraint branch, control updates in the constraint branch]
-        since the previous validation.
+        Rows [step, number of steps in the constraint branch since the previous validation].
     """
     if not history:
         return
@@ -635,7 +936,7 @@ def write_history(folder, spec, history, constraint_counts):
                fmt=["%d"] + ["%.5e"] * len(names) + ["%d"], delimiter=",",
                header="step," + ",".join(names) + ",elapsed_time", comments="")
     np.savetxt(folder / "constraint_batches.csv", np.atleast_2d(constraint_counts), fmt="%d", delimiter=",",
-               header="step,value_updates_in_constraint_branch,control_updates_in_constraint_branch", comments="")
+               header="step,steps_in_constraint_branch", comments="")
 
 
 def plot_history(folder, spec, history):
@@ -756,16 +1057,26 @@ def train(model, p, folder, generators):
         _, score = validate()
         progress = {"next_step": 0, "min_score": score, "best": copy.deepcopy(model.networks.state_dict()),
                     "best_step": -1, "history": [], "constraint_counts": [], "elapsed": 0.0,
-                    "pending_constraints": [0, 0]}
+                    "pending_constraints": 0}
         print(f"validation score of the warm start weights {score:.6e}", flush=True)
+
+    if p.compile_training:
+        # The trial batch comes from a copy of the training generator, which itself does not advance.
+        trial_generator = torch.Generator()
+        trial_generator.set_state(training_generator.get_state())
+        _, message = model.compile_for_training(hjb.sample_state(p, p.batch_size, trial_generator))
+    else:
+        message = "not compiled, compile_training is no"
+    # Whether the steps ran compiled is part of the result: it changes the rounding.
+    (folder / "training_functions.txt").write_text(message + "\n")
+    print(f"training functions: {message} ({time.time() - start_time:.0f} seconds since the start)", flush=True)
 
     # The elapsed time counts from the start of the program, plus the time before an interruption.
     start_time -= progress["elapsed"]
     for step in range(progress["next_step"], p.num_iterations):
         state = hjb.sample_state(p, p.batch_size, training_generator)
-        _, _, constrained_v, constrained_c = train_step(model, state, optimizers)
-        progress["pending_constraints"][0] += constrained_v
-        progress["pending_constraints"][1] += constrained_c
+        _, _, constrained = train_step(model, state, optimizers)
+        progress["pending_constraints"] += constrained
         if step % p.logging_frequency == 0:
             residuals, score = validate()
             if not math.isfinite(score):
@@ -774,8 +1085,8 @@ def train(model, p, folder, generators):
             if score < progress["min_score"]:
                 progress.update(min_score=score, best=copy.deepcopy(model.networks.state_dict()), best_step=step)
             progress["history"].append([step, *residuals, time.time() - start_time])
-            progress["constraint_counts"].append([step, *progress["pending_constraints"]])
-            progress["pending_constraints"] = [0, 0]
+            progress["constraint_counts"].append([step, progress["pending_constraints"]])
+            progress["pending_constraints"] = 0
             write_history(folder, spec, progress["history"], progress["constraint_counts"])
         if (step + 1) % p.checkpoint_frequency == 0 and step + 1 < p.num_iterations:
             progress.update(next_step=step + 1, elapsed=time.time() - start_time)

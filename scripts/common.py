@@ -44,7 +44,8 @@ def trained_logK_max(export_folder):
         logK_max of the run.
     """
     if parameter_file(export_folder.parent).exists():
-        return read_run_parameters(export_folder.parent).logK_max
+        # A record written before a parameter was added to the code is still read.
+        return read_run_parameters(export_folder.parent, complete=False).logK_max
     recorded = {}
     for regime in REGIMES_IN_SOLVE_ORDER:
         regime_record = export_folder / regime / "params.txt"

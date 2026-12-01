@@ -3,7 +3,7 @@
 #SBATCH --partition=standard
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=1
 #SBATCH --mem=16G
 #SBATCH --time=1-00:00:00
 #
@@ -27,8 +27,8 @@ set -eo pipefail
 # Python 3.12 with PyTorch.
 source /project/lhansen/dl.sh
 
-# Use exactly the CPUs that Slurm allocated to this job. The same seed repeats
-# a run bit for bit only with the same number of threads.
+# Use exactly the CPUs that Slurm allocated to this job. The same seed repeats a run bit
+# for bit only with the same number of threads, the same compile setting and the same type of CPU.
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 export MKL_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 export OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
@@ -37,6 +37,12 @@ export NUMEXPR_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 export MPLBACKEND=Agg
 # Keep the code copy free of cache files.
 export PYTHONDONTWRITEBYTECODE=1
+# Compiled training functions are built for the CPU of this node: keep them in a folder
+# of this job on the node, never in a folder shared with nodes of another CPU type.
+export TORCHINDUCTOR_CACHE_DIR="/tmp/torchinductor_${USER}_${SLURM_JOB_ID}"
+# The compiler runs in this job's CPUs, not in a pool sized by the CPUs of the node.
+export TORCHINDUCTOR_COMPILE_THREADS="$SLURM_CPUS_PER_TASK"
+trap 'rm -rf "$TORCHINDUCTOR_CACHE_DIR"' EXIT
 
 echo "job $SLURM_JOB_ID on $(hostname) with $SLURM_CPUS_PER_TASK CPUs"
 echo "regime $REGIME, code $RUN_FOLDER/code, parameters $RUN_FOLDER/output/run_parameters.txt"

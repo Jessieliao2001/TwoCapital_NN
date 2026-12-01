@@ -116,10 +116,13 @@ simulation_T=60                 # years
 simulation_dt=1/12              # step in years
 simulation_Z_margin=1e-6        # the simulated Z is kept inside [margin, 1 - margin]
 
-# Slurm and folders
+# Slurm, folders and execution. A run repeats bit for bit with the same seed only if the number of threads,
+# compile_training and the type of CPU of the nodes are the same (compiled code is built for the CPU it runs on).
 runs_root=/project/lhansen/TwoCapital_DL/runs   # folder under which every run gets its own folder
 time_limit=1-00:00:00           # Slurm time limit of one regime
-cpus_per_task=4                 # CPUs of one training job, which is also its number of threads (results repeat bit for bit only with the same number)
+compile_training=yes            # compile the functions of a training step (several times faster, same formulas, results differ by rounding)
+compile_tolerance=1e-3          # the compiled functions are used only if their losses on a trial batch agree with the uncompiled ones to this share of the value loss. Otherwise, or if compiling fails, the job trains uncompiled and says so in training_functions.txt
+cpus_per_task=1                 # CPUs of one training job, which is also its number of threads. One thread is fastest: the networks are small
 # ================== END RUN PARAMETERS ==================
 
 usage="usage: submit_run.sh RUN_NAME [--set name=value ...] | submit_run.sh RUN_NAME --resume [--set runs_root=FOLDER]"

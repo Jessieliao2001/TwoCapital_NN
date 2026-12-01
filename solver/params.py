@@ -22,7 +22,7 @@ import sys
 
 # Kind of every parameter a run needs: "number" (a decimal number or a fraction
 # of two integers such as 1/3), "integer", "numbers" (numbers separated by commas),
-# "names" (words separated by commas) and "text".
+# "names" (words separated by commas), "switch" (yes or no) and "text".
 REQUIRED_NAMES = {
     # Initial state of the simulation.
     "K0": "number", "Z0": "number", "Y0": "number", "R0": "number",
@@ -56,8 +56,9 @@ REQUIRED_NAMES = {
     # Simulation.
     "simulation_xis": "numbers", "simulation_T": "number", "simulation_dt": "number",
     "simulation_Z_margin": "number",
-    # Slurm and folders, recorded with the rest. cpus_per_task is also the number of threads.
-    "runs_root": "text", "time_limit": "text", "cpus_per_task": "integer",
+    # Slurm, folders and execution, recorded with the rest. cpus_per_task is also the number of threads.
+    "runs_root": "text", "time_limit": "text", "cpus_per_task": "integer", "compile_training": "switch",
+    "compile_tolerance": "number",
 }
 
 
@@ -75,6 +76,10 @@ def _convert(kind, text):
         return _number(text)
     if kind == "integer":
         return int(text)
+    if kind == "switch":
+        if text not in ("yes", "no"):
+            raise ValueError("neither yes nor no")
+        return text == "yes"
     items = [item.strip() for item in text.split(",")]
     if kind == "numbers":
         return tuple(_number(item) for item in items)
@@ -114,7 +119,7 @@ class Params:
         return dict(self._values)
 
 
-def parse_parameters(text, source="parameters"):
+def parse_parameters(text, source="parameters", complete=True):
     """Read parameters from lines "name=value" and check them.
 
     Parameters
@@ -123,6 +128,11 @@ def parse_parameters(text, source="parameters"):
         One parameter per line. Everything after "#" is a comment. Empty lines are skipped.
     source : str
         Name of the text in error messages.
+    complete : bool
+        True for a program that runs with the parameters: every name of REQUIRED_NAMES must
+        be there. False for a tool that only looks up values in the record of a finished
+        run, which may have been written before a parameter was added: names that are
+        missing are then simply absent from the result.
 
     Returns
     -------
@@ -147,7 +157,8 @@ def parse_parameters(text, source="parameters"):
             problems.append(f"{name} is given twice")
         else:
             raw[name] = value
-    problems += [f"{name} is missing" for name in REQUIRED_NAMES if name not in raw]
+    if complete:
+        problems += [f"{name} is missing" for name in REQUIRED_NAMES if name not in raw]
     problems += [f"{name} is not a parameter of the code" for name in raw if name not in REQUIRED_NAMES]
 
     values = {}
@@ -157,7 +168,7 @@ def parse_parameters(text, source="parameters"):
                 values[name] = _convert(kind, raw[name])
             except (ValueError, ZeroDivisionError):
                 problems.append(f"{name}={raw[name]} is not of kind {kind}")
-    if not problems:
+    if not problems and complete:
         problems += _inconsistencies(values)
     if problems:
         raise ValueError(f"{source}:\n  " + "\n  ".join(problems))
@@ -192,20 +203,22 @@ def parameter_file(run_folder):
     return pathlib.Path(run_folder) / "output" / "run_parameters.txt"
 
 
-def read_run_parameters(run_folder):
+def read_run_parameters(run_folder, complete=True):
     """Read and check the parameters of one run.
 
     Parameters
     ----------
     run_folder : str or pathlib.Path
         Folder of the run. Its file output/run_parameters.txt was written at submission.
+    complete : bool
+        See parse_parameters.
 
     Returns
     -------
     Params
     """
     path = parameter_file(run_folder)
-    return parse_parameters(path.read_text(), source=str(path))
+    return parse_parameters(path.read_text(), source=str(path), complete=complete)
 
 
 if __name__ == "__main__":

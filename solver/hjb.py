@@ -138,6 +138,25 @@ def network_input(columns, state, p, after_jump=None):
     return torch.cat([column(name) for name in columns], dim=1)
 
 
+def controls_from_networks(spec, networks, X):
+    """Evaluate the control networks of a regime at a network input.
+
+    Parameters
+    ----------
+    networks : mapping
+        Network name (i_g_nn, i_d_nn and, with R&D, i_r_nn) -> network.
+    X : Tensor
+        From network_input with the inputs of the regime.
+
+    Returns
+    -------
+    Controls
+        The R&D network gives -log i_r, so i_r = exp(-network) lies in (0, 1).
+    """
+    i_r = torch.exp(-networks["i_r_nn"](X)) if spec.has_rd else None
+    return Controls(networks["i_g_nn"](X), networks["i_d_nn"](X), i_r)
+
+
 def value_and_controls(spec, p, networks, state):
     """Evaluate the networks of a regime at a batch of states.
 
@@ -151,53 +170,41 @@ def value_and_controls(spec, p, networks, state):
     v : Tensor
         Value, shape (batch, 1).
     controls : Controls
-        The R&D network gives -log i_r, so i_r = exp(-network) lies in (0, 1).
     """
     X = network_input(spec.inputs, state, p)
-    i_r = torch.exp(-networks["i_r_nn"](X)) if spec.has_rd else None
-    return networks["v_nn"](X), Controls(networks["i_g_nn"](X), networks["i_d_nn"](X), i_r)
+    return networks["v_nn"](X), controls_from_networks(spec, networks, X)
 
 
-def value_derivatives(v, state, has_rd, create_graph):
-    """First and second derivatives of v in log K, Z, Y and, with R&D, log R, by automatic differentiation.
+def value_with_derivatives(spec, value_network, X):
+    """Value v and its first and second derivatives in log K, Z, Y and, with R&D, log R.
 
-    The rows of a network output are independent (the batch normalisation layers use
-    fixed statistics), so the derivative of the sum over the batch is the derivative at each point.
+    The derivatives are carried through the layers of the network together with the
+    value, in one forward pass (FeedForwardSubNet.forward_with_derivatives). Each state
+    variable is one column of the network input, so a derivative in the state is a
+    derivative in that column.
 
     Parameters
     ----------
-    v : Tensor
-        Network value of shape (batch, 1), computed from state.
-    state : State
-        Its columns logK, Z, Y and, with R&D, logR must require gradients.
-    has_rd : bool
-        Also return the derivatives in log R.
-    create_graph : bool
-        Keep the derivatives differentiable with respect to the value network. Needed
-        only for the value update. Otherwise the derivatives are returned as constants.
+    value_network : FeedForwardSubNet
+    X : Tensor
+        From network_input with the inputs of the regime.
 
     Returns
     -------
-    ValueDerivatives
+    v : Tensor
+        Shape (batch, 1).
+    derivatives : ValueDerivatives
+        They depend on the weights of the network like v does, so a loss built from them
+        can be differentiated with respect to the weights.
     """
-    columns = (state.logK, state.Z, state.Y) + ((state.logR,) if has_rd else ())
-    # The first derivatives always keep their graph: the second derivatives are derivatives of them.
-    first = torch.autograd.grad(v.sum(), columns, create_graph=True)
-    v_logK, v_Z, v_Y = first[:3]
-    v_logR = first[3] if has_rd else None
-
-    def second(first_derivative, wrt):
-        """Differentiate the sum of a first derivative with respect to state columns."""
-        return torch.autograd.grad(first_derivative.sum(), wrt, create_graph=create_graph, retain_graph=True)
-
-    v_logKlogK, v_logKZ = second(v_logK, (state.logK, state.Z))
-    (v_ZZ,) = second(v_Z, (state.Z,))
-    (v_YY,) = second(v_Y, (state.Y,))
-    v_logRlogR = second(v_logR, (state.logR,))[0] if has_rd else None
-    derivatives = ValueDerivatives(v_logK, v_logKlogK, v_logKZ, v_Z, v_ZZ, v_Y, v_YY, v_logR, v_logRlogR)
-    if not create_graph:
-        derivatives = ValueDerivatives(*(None if d is None else d.detach() for d in derivatives))
-    return derivatives
+    names = ("logK", "Z", "Y") + (("logR",) if spec.has_rd else ())
+    columns = tuple(spec.inputs.index(name) for name in names)
+    # Second derivatives needed: (log K, log K), (log K, Z), (Z, Z), (Y, Y) and, with R&D, (log R, log R).
+    pairs = ((0, 0), (0, 1), (1, 1), (2, 2)) + (((3, 3),) if spec.has_rd else ())
+    v, first, second = value_network.forward_with_derivatives(X, columns, pairs)
+    v_logR, v_logRlogR = (first[3], second[4]) if spec.has_rd else (None, None)
+    return v, ValueDerivatives(first[0], second[0], second[1], first[1], second[2], first[2], second[3],
+                               v_logR, v_logRlogR)
 
 
 def log_N_slopes(damage, Y, lambda_3, p):
@@ -382,15 +389,17 @@ def evaluate_jump_targets(spec, p, continuation_networks, state):
         one tensor (batch, 1): the state does not change. A damage jump gives a tuple of L
         tensors, one per lambda_3(l), each at Y = y_upper.
     """
+    batch_size = state.Y.shape[0]
     values = []
     for jump in active_jumps(spec, p.pi):
         if jump.event == "damage":
             states_after_jump = [{"Y": p.y_upper, "lambda_3": lambda_3_l} for lambda_3_l in p.lambda_3_values]
         else:
             states_after_jump = [None]
-        network = continuation_networks[jump.target]
-        values.append(tuple(network(network_input(REGIMES[jump.target].inputs, state, p, after_jump))
-                            for after_jump in states_after_jump))
+        # All states after the jump go through the network as one batch.
+        inputs = torch.cat([network_input(REGIMES[jump.target].inputs, state, p, after_jump)
+                            for after_jump in states_after_jump])
+        values.append(tuple(continuation_networks[jump.target](inputs).split(batch_size)))
     return tuple(values)
 
 
@@ -470,7 +479,7 @@ def first_order_conditions(spec, p, state, controls, derivatives, c):
     return FOC_d, FOC_g, FOC_r
 
 
-def pde_rhs(spec, p, networks, state, jump_values, create_graph=False):
+def pde_rhs(spec, p, networks, state, jump_values, differentiate=None, controls=None):
     """HJB right side, delta v and first order condition residuals of one regime.
 
     Parameters
@@ -478,24 +487,48 @@ def pde_rhs(spec, p, networks, state, jump_values, create_graph=False):
     networks : mapping
         Network name (v_nn, i_g_nn, i_d_nn and, with R&D, i_r_nn) -> network.
     state : State
-        Sampled states. They are used as constants: the function takes its own copies
-        to differentiate v.
+        Sampled states.
     jump_values : tuple
         From evaluate_jump_targets on the same state.
-    create_graph : bool
-        True in the value update, where the loss is differentiated through the derivatives of v.
+    differentiate : str, optional
+        Which weights the result will be differentiated in: "value" (the value update: the
+        controls are then constants), "controls" (the control update: v and its derivatives
+        are then constants), or None (validation and simulation: nothing is recorded for
+        differentiation, which is faster).
+    controls : Controls, optional
+        Controls at state that were computed before. If omitted, the control networks are evaluated.
 
     Returns
     -------
     HJBTerms
     """
-    # Fresh leaves, so that v can be differentiated with respect to the state.
-    state = State(*(column.detach().requires_grad_(name in ("logK", "Z", "Y", "logR"))
-                    for name, column in zip(STATE_COLUMNS, state)))
-    Z, xi = state.Z, torch.exp(state.log_xi)
+    if differentiate not in ("value", "controls", None) or (differentiate == "controls" and controls is not None):
+        raise ValueError("differentiate must be 'value', 'controls' or None, and 'controls' needs the control networks")
+    X = network_input(spec.inputs, state, p)
+    with torch.set_grad_enabled(differentiate == "value"):
+        v, d = value_with_derivatives(spec, networks["v_nn"], X)
+    if controls is None:
+        with torch.set_grad_enabled(differentiate == "controls"):
+            controls = controls_from_networks(spec, networks, X)
+    with torch.set_grad_enabled(differentiate is not None):
+        return _assemble(spec, p, state, jump_values, v, d, controls)
 
-    v, controls = value_and_controls(spec, p, networks, state)
-    d = value_derivatives(v, state, spec.has_rd, create_graph)
+
+def _assemble(spec, p, state, jump_values, v, d, controls):
+    """Put the HJB right side and the first order conditions together from v, its derivatives and the controls.
+
+    Parameters
+    ----------
+    v : Tensor
+    d : ValueDerivatives
+    controls : Controls
+        All at state. See pde_rhs for the other arguments.
+
+    Returns
+    -------
+    HJBTerms
+    """
+    Z, xi = state.Z, torch.exp(state.log_xi)
     n_Y, n_YY = log_N_slopes(spec.damage, state.Y, state.lambda_3, p)
     h = distortions(spec, p, state, d)
     c = consumption(spec, p, state, controls)

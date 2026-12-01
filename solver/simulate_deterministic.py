@@ -183,10 +183,10 @@ def simulate_path(model, p, xi):
     i_g, i_d, i_r = (values.reshape(-1) for values in path_controls)
 
     # Drift distortions along the path, from the derivatives of v.
-    leaf = hjb.State(*(values.clone().requires_grad_(name in ("logK", "Z", "Y", "logR"))
-                       for name, values in zip(hjb.State._fields, path)))
-    v_path, _ = model.evaluate(leaf)
-    h = hjb.distortions(spec, p, leaf, hjb.value_derivatives(v_path, leaf, spec.has_rd, create_graph=False))
+    with torch.no_grad():
+        _, derivatives = hjb.value_with_derivatives(spec, model.networks["v_nn"],
+                                                    hjb.network_input(spec.inputs, path, p))
+        h = hjb.distortions(spec, p, path, derivatives)
     logK, Z, Y, logR, lambda_3, log_xi = (values.reshape(-1) for values in path)
     K, R = torch.exp(logK), torch.exp(logR)
 
